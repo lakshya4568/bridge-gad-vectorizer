@@ -39,7 +39,9 @@ def join_quad_beziers(curves, join_tol=0.5, fit_tol=0.5, w_tol=0.5):
     spatial_dims_n = 2
 
     previous_curves_n = len(curves)
-    curves = {i: torch.as_tensor(curves[i]) for i in range(previous_curves_n)}
+    if previous_curves_n == 0:
+        return torch.zeros((0, spatial_dims_n * 3 + 1), dtype=torch.float32)
+    curves = {i: torch.as_tensor(curves[i], dtype=torch.float32) for i in range(previous_curves_n)}
 
     source_points = dict()
     for i in range(previous_curves_n):
@@ -151,7 +153,7 @@ def join_quad_beziers(curves, join_tol=0.5, fit_tol=0.5, w_tol=0.5):
                 fit_p3 = fit_p3.reshape(1, spatial_dims_n, 1)
 
                 source_points_of_both = source_points[i] + source_points[j]
-                sp_tensor = torch.tensor(source_points_of_both).permute(1, 0).contiguous()
+                sp_tensor = torch.tensor(source_points_of_both, dtype=p1.dtype, device=p1.device).permute(1, 0).contiguous()
                 dists, _ = calculate_canonical_coordinates_with_cardano(
                     fit_p1, fit_p2, fit_p3, sp_tensor, real_distance=True
                 )
@@ -176,7 +178,7 @@ def join_quad_beziers(curves, join_tol=0.5, fit_tol=0.5, w_tol=0.5):
         if previous_curves_n == len(curves):
             break
         previous_curves_n = len(curves)
-        maxi = max(curves.keys())
+        maxi = max(curves.keys()) + 1
 
     return torch.stack(list(curves.values()))
 

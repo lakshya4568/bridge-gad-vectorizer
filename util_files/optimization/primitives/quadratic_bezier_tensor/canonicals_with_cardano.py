@@ -94,7 +94,7 @@ def calculate_canonical_coordinates_with_cardano(self, pixel_coords, tol=1e-3, d
     sols = alpha_modulus.new_empty([3, patches_n, primitives_n, pixels_n])
     for i in range(3):
         alpha_phase_shifted = alpha_phase + np.pi * 2 * i / 3
-        p_over_three_alpha_m = p / (alpha_modulus * 3)
+        p_over_three_alpha_m = p / (alpha_modulus * 3 + division_epsilon)
         sol_im = (alpha_modulus + p_over_three_alpha_m) * alpha_phase_shifted.sin()
         real_sol = sol_im.abs() < tol
         sol_re = (alpha_modulus - p_over_three_alpha_m) * alpha_phase_shifted.cos()

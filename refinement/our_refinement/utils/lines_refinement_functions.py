@@ -38,9 +38,9 @@ try:
     w = config.render_res
     padding = config.padding
 except:
-    # Fallback to hardcoded values
+    # Fallback to hardcoded values (synced with config/refinement/default.yaml)
     h, w = 64, 64
-    padding = 1
+    padding = 3
 
 padded_h = h + padding * 2
 padded_w = w + padding * 2
@@ -101,11 +101,11 @@ class NonanAdam(torch.optim.Adam):
                 state["step"] += 1
 
                 if group["weight_decay"] != 0:
-                    grad.add_(group["weight_decay"], p.data)
+                    grad.add_(p.data, alpha=group["weight_decay"])
 
                 # Decay the first and second moment running average coefficient
-                exp_avg.mul_(beta1).add_(1 - beta1, grad)
-                exp_avg_sq.mul_(beta2).addcmul_(1 - beta2, grad, grad)
+                exp_avg.mul_(beta1).add_(grad, alpha=1 - beta1)
+                exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1 - beta2)
                 if amsgrad:
                     # Maintains the maximum of all 2nd moment running avg. till now
                     torch.max(max_exp_avg_sq, exp_avg_sq, out=max_exp_avg_sq)
@@ -122,7 +122,7 @@ class NonanAdam(torch.optim.Adam):
                 assert torch.all(torch.isfinite(exp_avg))
                 assert torch.all(torch.isfinite(denom))
 
-                p.data.addcdiv_(-step_size, exp_avg, denom)
+                p.data.addcdiv_(exp_avg, denom, value=-step_size)
 
         return loss
 
@@ -935,13 +935,6 @@ class MeanFieldEnergyComputer:
         cx = (x1 + x2) / 2
         cy = (y1 + y2) / 2
         del x1, x2, y1, y2
-        # Debug: log shapes to diagnose broadcasting mismatches
-        try:
-            print(
-                f"[DEBUG] shapes before broadcast: cx={tuple(cx.unsqueeze(-1).shape)}, cy={tuple(cy.unsqueeze(-1).shape)}, lx={tuple(lx.unsqueeze(-1).shape)}, ly={tuple(ly.unsqueeze(-1).shape)}, excess_raster={tuple(excess_raster.shape)}, rasters_batch={tuple(rasters_batch.shape)}, raster_coordinates0={tuple(raster_coordinates[0].shape)}, raster_coordinates1={tuple(raster_coordinates[1].shape)}"
-            )
-        except Exception:
-            pass
 
         # Ensure rasters_batch has shape (batch, 1, rasters_n) to match excess_raster
         if rasters_batch.ndim == 3:
@@ -982,19 +975,18 @@ class MeanFieldEnergyComputer:
         candidates &= empty
         points_to_the_right = canonical_raster_y >= 0
         candidates_one_side = points_to_the_right & candidates
-        if not candidates_one_side.any(dim=-1).all():
-            raise EmptyPixelError("Couldn't find any empty pixel to the right during excess charge weighting")
         max_y = canonical_raster_y.masked_fill(~candidates_one_side, np.inf)
         max_y = max_y.min(dim=-1)[0]
+        # Fallback to canvas edge when a solid line spans the entire padded patch without an empty pixel
+        max_y = torch.where(torch.isfinite(max_y), max_y, torch.full_like(max_y, float(padded_h + padded_w)))
         candidates_one_side = ~points_to_the_right
         del points_to_the_right
         candidates_one_side &= candidates
-        if not candidates_one_side.any(dim=-1).all():
-            raise EmptyPixelError("Couldn't find any empty pixel to the left during excess charge weighting")
         del candidates
         min_y = canonical_raster_y.masked_fill(~candidates_one_side, -np.inf)
         del candidates_one_side
         min_y = min_y.max(dim=-1)[0]
+        min_y = torch.where(torch.isfinite(min_y), min_y, torch.full_like(min_y, -float(padded_h + padded_w)))
 
         # 7.3. Select all empty pixels within the 'y' edges of the rectangle
         within_y_edges = canonical_raster_y > min_y.unsqueeze(-1)
@@ -1108,9 +1100,12 @@ def mean_vector_field_energy_lines(
         x2 = lines_batch[..., 2]
         y2 = lines_batch[..., 3]
 
-        # 1. Render each line on binary supersample grid and subsample
-        sample_coordinates = supersampling_strategy.supersample(raster_coordinates)
-        individual_rasterizations = render_lines(x1, y1, x2, y2, lines_batch[:, :, 4], sample_coordinates)
+        # 1. Render each line on binary supersample grid and subsample (reuse cached sample_coordinates when default)
+        if isinstance(supersampling_strategy, RegularSupersampling) and supersampling_strategy.supersamples_per_dimension == 4:
+            _sample_coords = sample_coordinates.to(x1.device)
+        else:
+            _sample_coords = supersampling_strategy.supersample(raster_coordinates.to(x1.device))
+        individual_rasterizations = render_lines(x1, y1, x2, y2, lines_batch[:, :, 4], _sample_coords)
         individual_rasterizations = supersampling_strategy.subsample(individual_rasterizations, dtype=dtype)
 
         # 2. Put unit vector charge, aligned along the line, into every pixel shaded by the line
@@ -1269,19 +1264,17 @@ def size_energy(
         candidates &= empty
         points_to_the_right = canonical_raster_y >= 0
         candidates_one_side = points_to_the_right & candidates
-        if not candidates_one_side.any(dim=-1).all():
-            raise EmptyPixelError("Couldn't find any empty pixel to the right during size energy calculation")
         max_y = canonical_raster_y.masked_fill(~candidates_one_side, np.inf)
         max_y = max_y.min(dim=-1)[0]
+        max_y = torch.where(torch.isfinite(max_y), max_y, torch.full_like(max_y, float(padded_h + padded_w)))
         candidates_one_side = ~points_to_the_right
         del points_to_the_right
         candidates_one_side &= candidates
-        if not candidates_one_side.any(dim=-1).all():
-            raise EmptyPixelError("Couldn't find any empty pixel to the left during size energy calculation")
         del candidates
         min_y = canonical_raster_y.masked_fill(~candidates_one_side, -np.inf)
         del candidates_one_side
         min_y = min_y.max(dim=-1)[0]
+        min_y = torch.where(torch.isfinite(min_y), min_y, torch.full_like(min_y, -float(padded_h + padded_w)))
 
         # 6.3. Select all empty pixels within the 'y' edges of the rectangle
         within_y_edges = canonical_raster_y > min_y.unsqueeze(-1)
@@ -1364,7 +1357,7 @@ def reinit_excess_lines(
         # 2. Find patches that have significant excess and are in the considered set
         device = cx.device
         num_patches = max_excess.shape[0]
-        patches_considered_mask = torch.tensor(patches_to_consider, dtype=torch.bool, device=device)
+        patches_considered_mask = torch.as_tensor(patches_to_consider, dtype=torch.bool, device=device)
         patches_with_excess = (max_excess >= min_raster_to_fill) & patches_considered_mask
         if patches_with_excess.sum() == 0:
             return
@@ -1662,7 +1655,7 @@ def collapse_redundant_lines(cx, cy, theta, length, width, patches_to_consider, 
         patch_rasterizations = individual_rasterizations.sum(1, dtype=enum_type)
 
         for line_i in range(lines_n):
-            patches_to_work_with = torch.tensor(patches_to_consider, dtype=torch.bool, device=cx.device)
+            patches_to_work_with = torch.as_tensor(patches_to_consider, dtype=torch.bool, device=cx.device)
             # 3. Check if a line is redundant.
             # Remember, that our renderings on the subsample grid are binary.
             # For each pixel where the current line is rendered

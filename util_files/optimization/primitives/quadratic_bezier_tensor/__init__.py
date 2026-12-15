@@ -205,6 +205,9 @@ class QuadraticBezierTensor(PrimitiveTensor):
         else:
             return self._width
 
+    def _canonical_y_midpoint_offset(self):
+        return self.tb.reshape(self.patches_n, self.primitives_n, 1)
+
     def calculate_canonical_coordinates(self, pixel_coords, from_midpoint=False, tol=1e-3, division_epsilon=1e-4):
         r"""
 
@@ -247,7 +250,7 @@ class QuadraticBezierTensor(PrimitiveTensor):
         bisector_to_t1 = torch.where(
             bisector_to_t1 >= 0,
             bisector_to_t1.clamp(min=qbezier_min_fold_halfangle_radians),
-            bisector_to_t1.clamp(max=qbezier_min_fold_halfangle_radians),
+            bisector_to_t1.clamp(max=-qbezier_min_fold_halfangle_radians),
         )
         torch.add(t_bisector, bisector_to_t1, out=self._theta1.data)
         del bisector_to_t1
@@ -257,7 +260,7 @@ class QuadraticBezierTensor(PrimitiveTensor):
         bisector_to_t2 = torch.where(
             bisector_to_t2 >= 0,
             bisector_to_t2.clamp(min=qbezier_min_fold_halfangle_radians),
-            bisector_to_t2.clamp(max=qbezier_min_fold_halfangle_radians),
+            bisector_to_t2.clamp(max=-qbezier_min_fold_halfangle_radians),
         )
         torch.add(t_bisector, bisector_to_t2, out=self._theta2.data)
         del bisector_to_t2, t_bisector
@@ -437,6 +440,9 @@ class QuadraticBezierTensor(PrimitiveTensor):
         self._p3 = None
         self._b_to_p1 = None
         self._b_to_p3 = None
+        self._segments_p1 = None
+        self._segments_dir = None
+        self._segments_length = None
         self._unit_energy = None
         self._q_collinearity = None
 
@@ -446,6 +452,9 @@ class QuadraticBezierTensor(PrimitiveTensor):
         self._p3 = None
         self._b_to_p1 = None
         self._b_to_p3 = None
+        self._segments_p1 = None
+        self._segments_dir = None
+        self._segments_length = None
         self._unit_energy = None
         self._q_collinearity = None
 
@@ -510,24 +519,30 @@ class QuadraticBezierTensor(PrimitiveTensor):
         p2 = self.p2.data
         p3 = self.p3.data
 
-        # 1. Put p2 at coords_to_reinit
+        # 1. Put p2 at coords_to_reinit (preserve exact [patch, prim] -> [x, y] mapping!)
         patches_n, spatial_dims_n, primitives_n = p2.shape
-        primitives_to_reinit = primitives_to_reinit.reshape(patches_n, 1, primitives_n)
+        mask_pk = primitives_to_reinit.reshape(patches_n, primitives_n).to(dtype=torch.bool)
+        if not mask_pk.any():
+            return
+        primitives_to_reinit = mask_pk.reshape(patches_n, 1, primitives_n)
         if coords_to_reinit_at is not None:
-            p2.masked_scatter_(primitives_to_reinit, coords_to_reinit_at)
+            coords_to_reinit_at = coords_to_reinit_at.to(device=p2.device, dtype=p2.dtype)
+            p2_pk2 = p2.permute(0, 2, 1).contiguous()
+            p2_pk2[mask_pk] = coords_to_reinit_at
+            p2 = p2_pk2.permute(0, 2, 1).contiguous()
         else:
-            # keep in place
-            coords_to_reinit_at = p2[primitives_to_reinit.expand_as(p2)].reshape(-1, spatial_dims_n)
+            coords_to_reinit_at = p2.permute(0, 2, 1)[mask_pk].contiguous()
 
         # 2. Put p1 and p3 at `initial_length / 2` distances from p2
-        dp = coords_to_reinit_at.new_tensor([[initial_length / 2, 0]])
-        p1_coords = coords_to_reinit_at - dp
-        p1.masked_scatter_(primitives_to_reinit, p1_coords)
-        del p1_coords
+        dp = coords_to_reinit_at.new_tensor([[initial_length / 2, 0.0]])
+        p1_pk2 = p1.permute(0, 2, 1).contiguous()
+        p1_pk2[mask_pk] = coords_to_reinit_at - dp
+        p1 = p1_pk2.permute(0, 2, 1).contiguous()
 
-        p3_coords = coords_to_reinit_at + dp
-        p3.masked_scatter_(primitives_to_reinit, p3_coords)
-        del p3_coords, dp
+        p3_pk2 = p3.permute(0, 2, 1).contiguous()
+        p3_pk2[mask_pk] = coords_to_reinit_at + dp
+        p3 = p3_pk2.permute(0, 2, 1).contiguous()
+        del dp, p1_pk2, p3_pk2
 
         # 3. Reinit widths
         self._width.data.masked_fill_(primitives_to_reinit, initial_width)

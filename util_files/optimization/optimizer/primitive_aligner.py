@@ -264,7 +264,11 @@ def prepare_pixel_coordinates(raster_tensor, dtype=None):
     if dtype is None:
         dtype = raster_tensor.dtype
 
-    pixel_coords = torch.meshgrid(torch.arange(patch_height, dtype=dtype), torch.arange(patch_width, dtype=dtype))
+    pixel_coords = torch.meshgrid(
+        torch.arange(patch_height, dtype=dtype),
+        torch.arange(patch_width, dtype=dtype),
+        indexing="ij",
+    )
     pixel_coords = torch.stack([pixel_coords[1].reshape(-1), pixel_coords[0].reshape(-1)])
     if not pixel_center_coodinates_are_integer:
         pixel_coords += 0.5

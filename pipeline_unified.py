@@ -79,8 +79,29 @@ class UnifiedPipeline:
 
             return render_optimization_hard(patches_rgb, patches_vector, device, options, options.sample_name)
         elif self.primitive_type == "curve":
-            # Curve refinement has a different interface - would need adaptation
-            raise NotImplementedError("Curve refinement unification pending")
+            from util_files.optimization.optimizer.adam import Adam
+            from util_files.optimization.primitives.quadratic_bezier_tensor import (
+                QuadraticBezierTensor,
+            )
+
+            raster_t = torch.as_tensor((255.0 - patches_rgb[..., 0]) / 255.0, dtype=torch.float32, device=device)
+            pv = torch.as_tensor(patches_vector, dtype=torch.float32, device=device)
+            p1 = pv[:, :, 0:2].permute(0, 2, 1).contiguous()
+            p2 = pv[:, :, 2:4].permute(0, 2, 1).contiguous()
+            p3 = pv[:, :, 4:6].permute(0, 2, 1).contiguous()
+            w = pv[:, :, 6:7].permute(0, 2, 1).contiguous().clamp(min=0.3)
+            qbt = QuadraticBezierTensor(p1, p2, p3, w, dtype=torch.float32, device=device)
+            aligner = Adam(qbt, raster_t, lr=getattr(options, "lr", 0.05))
+            iters = getattr(options, "optimization_iters_n", 60)
+            for it in range(iters):
+                if it > 0 and it % getattr(options, "merge_period", 40) == 0:
+                    aligner.prim_ten.merge_close()
+                aligner.step(it, reinit_period=getattr(options, "reinit_period", 20))
+            out = torch.cat(
+                [aligner.prim_ten.p1.data, aligner.prim_ten.p2.data, aligner.prim_ten.p3.data, aligner.prim_ten._width.data],
+                dim=1,
+            ).permute(0, 2, 1).contiguous()
+            return out
         else:
             raise ValueError(f"Unknown primitive type: {self.primitive_type}")
 
@@ -119,8 +140,15 @@ class UnifiedPipeline:
 
             return postprocess(vector_data, patches_offsets, input_rgb, cleaned_image, 0, options)
         elif self.primitive_type == "curve":
-            # Curve merging has different interface - would need adaptation
-            raise NotImplementedError("Curve merging unification pending")
+            from util_files.simplification.join_qb import join_quad_beziers
+
+            curves_t = torch.as_tensor(vector_data, dtype=torch.float32).reshape(-1, 7)
+            if len(curves_t) == 0:
+                return np.zeros((0, 7), dtype=np.float32), None
+            w_scale = float(np.percentile(curves_t[:, -1].cpu().numpy(), 90))
+            tol = max(0.5, 0.5 * w_scale)
+            merged = join_quad_beziers(curves_t.cpu(), join_tol=tol, fit_tol=tol, w_tol=np.inf)
+            return merged.cpu().numpy(), None
         else:
             raise ValueError(f"Unknown primitive type: {self.primitive_type}")
 

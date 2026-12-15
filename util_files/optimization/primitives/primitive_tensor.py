@@ -92,6 +92,9 @@ class PrimitiveTensor:
         self.size_fixed = False
         self.invalidate_size_dependent()
 
+    def _canonical_y_midpoint_offset(self):
+        return 0.0
+
     def get_q_collinearity(
         self, pixel_coords, q_prim, collinearity_beta=collinearity_beta, division_epsilon=division_epsilon
     ):
@@ -106,10 +109,10 @@ class PrimitiveTensor:
 
         Returns
         -------
-        in_neighbourhood : torch.Tensor
-            Tensor of shape [patches_n, primitives_n, pixels_n] with True for pixels in neighbourhood of the primitive.
+        collinearity : torch.Tensor
+            Tensor of shape [patches_n, primitives_n, pixels_n] with collinearity repulsion weights.
         """
-        # 0. Reuse cached values if they weren't invalidated and pixel_coords are the same
+        # 0. Reuse cached raw canonical coordinates (from_midpoint=False) if not invalidated
         reuse_pixel_coords = (self._canonical_pixel_coords is not None) and torch.all(
             self._pixel_coords == pixel_coords
         )
@@ -118,23 +121,20 @@ class PrimitiveTensor:
 
         patches_n, primitives_n, pixels_n = q_prim.shape
 
-        # 1. Find canonical coordinates of the pixels
+        # 1. Find raw canonical coordinates (t in [0, 1] for curves, s in [0, L] for lines)
         if not reuse_pixel_coords:
-            # FIXME resolve the cashing clash with neighbourhood function where from_midpoint=True
-            assert False, "Should not use from_midpoint=True here"
-            canonical_x_abs, canonical_y = self.calculate_canonical_coordinates(pixel_coords, from_midpoint=True)
-            canonical_x_abs = canonical_x_abs.data
-            canonical_y = canonical_y.data
-            canonical_x_abs.abs_()
-            self._canonical_pixel_coords = canonical_x_abs, canonical_y
+            canonical_x_abs, canonical_y_raw = self.calculate_canonical_coordinates(pixel_coords, from_midpoint=False)
+            canonical_x_abs = canonical_x_abs.data.abs()
+            canonical_y_raw = canonical_y_raw.data
+            self._canonical_pixel_coords = canonical_x_abs, canonical_y_raw
             self._pixel_coords = pixel_coords
         del pixel_coords
-        canonical_x_abs, canonical_y = self._canonical_pixel_coords
+        canonical_x_abs, canonical_y_raw = self._canonical_pixel_coords
 
-        # 2. Calculate vector field
+        # 2. Calculate vector field at exact raw parameter t
         q_prim = q_prim.reshape(patches_n, 1, primitives_n, pixels_n)
-        vector_field = self.get_vector_field_at(canonical_y) * q_prim
-        del canonical_y
+        vector_field = self.get_vector_field_at(canonical_y_raw) * q_prim
+        del canonical_y_raw
 
         # 3. Calculate vector field of others
         primitives_dim_i = 2
@@ -188,16 +188,16 @@ class PrimitiveTensor:
         primitives_n = self.primitives_n
         spatial_dims_n, pixels_n = pixel_coords.shape
 
-        # 1. Find canonical coordinates of the pixels
+        # 1. Find canonical coordinates of the pixels (cached as raw from_midpoint=False, shifted here)
         if not reuse_pixel_coords:
-            canonical_x_abs, canonical_y = self.calculate_canonical_coordinates(pixel_coords, from_midpoint=True)
-            canonical_x_abs = canonical_x_abs.data
-            canonical_y = canonical_y.data
-            canonical_x_abs.abs_()
-            self._canonical_pixel_coords = canonical_x_abs, canonical_y
+            canonical_x_abs, canonical_y_raw = self.calculate_canonical_coordinates(pixel_coords, from_midpoint=False)
+            canonical_x_abs = canonical_x_abs.data.abs()
+            canonical_y_raw = canonical_y_raw.data
+            self._canonical_pixel_coords = canonical_x_abs, canonical_y_raw
             self._pixel_coords = pixel_coords
         del pixel_coords
-        canonical_x_abs, canonical_y = self._canonical_pixel_coords
+        canonical_x_abs, canonical_y_raw = self._canonical_pixel_coords
+        canonical_y = canonical_y_raw - self._canonical_y_midpoint_offset()
 
         # 2. Select empty raster pixels
         empty = pixel_values <= empty_pixel_tol
@@ -414,8 +414,8 @@ class PrimitiveTensor:
                     self.render_single_primitive_with_cairo(ctx, patch_i, primitive_i)
 
                     # remove int32 padding and copy data
-                    renderings[patch_i, primitive_i].numpy()[:] = (
-                        torch.as_tensor(buffer.reshape(height, buffer_width)[:, :width], dtype=self.dtype) / 255
+                    renderings[patch_i, primitive_i].copy_(
+                        torch.from_numpy(buffer.reshape(height, buffer_width)[:, :width].copy()).to(self.dtype) / 255.0
                     )
 
         return renderings
@@ -459,8 +459,8 @@ class PrimitiveTensor:
                     self.render_single_primitive_with_cairo(ctx, patch_i, primitive_i, min_width=min_width)
 
                 # remove int32 padding and copy data
-                renderings[patch_i].numpy()[:] = (
-                    torch.as_tensor(buffer.reshape(height, buffer_width)[:, :width], dtype=self.dtype) / 255
+                renderings[patch_i].copy_(
+                    torch.from_numpy(buffer.reshape(height, buffer_width)[:, :width].copy()).to(self.dtype) / 255.0
                 )
 
         return renderings

@@ -102,11 +102,16 @@ def render_optimization_hard(
 
         # Initialize data structures
         patches_rgb_im = np.copy(patches_rgb)
-        patches_vector = torch.tensor(patches_vector)
+        patches_vector = torch.as_tensor(patches_vector, dtype=torch.float32).clone()
         y_pred_rend = torch.zeros(
             (patches_vector.shape[0], patches_vector.shape[1], patches_vector.shape[2] - 1)
         )
-        patches_rgb = 1 - torch.tensor(patches_rgb).squeeze(3).unsqueeze(1) / 255.0
+        raw_t = torch.as_tensor(patches_rgb, dtype=torch.float32)
+        if raw_t.ndim == 4 and raw_t.shape[-1] == 1:
+            raw_t = raw_t.squeeze(-1)
+        elif raw_t.ndim == 4 and raw_t.shape[-1] == 3:
+            raw_t = raw_t.mean(dim=-1)
+        patches_rgb = 1.0 - raw_t.unsqueeze(1) / 255.0
 
         logger.info(
             f"Starting refinement optimization for dataset '{name}'",
@@ -191,10 +196,10 @@ def render_optimization_hard(
                 image_id=name,
             )
 
-            # Initialize optimization loop
+            # Initialize optimization loop (initial_vector is already numpy from line above)
             opt_loop = OptimizationLoop(
                 rasters_batch,
-                initial_vector.numpy(),
+                initial_vector,
                 device,
                 options.rendering_type,
                 batch_logger,
@@ -247,7 +252,8 @@ def render_optimization_hard(
                             )
                             break
 
-            # Store results
+            # Always finalize the last iteration state so tail iterations are never dropped
+            opt_loop.finalize_result()
             final_lines = opt_loop.get_final_result()
             y_pred_rend[batch_indices] = final_lines.cpu().detach()
 
@@ -260,14 +266,14 @@ def render_optimization_hard(
             except Exception:
                 pass
 
-            # Accumulate IOU data
+            # Accumulate IOU data safely across batches with variable early-stopping lengths
             if first_encounter:
                 first_encounter = False
-                iou_all = np.array(iou_mass)
-                mass_for_iou = np.array(mass_for_iou_one)
+                iou_all = list(iou_mass)
+                mass_for_iou = list(mass_for_iou_one)
             else:
-                iou_all = np.concatenate((iou_all, iou_mass), axis=1)
-                mass_for_iou = np.concatenate((mass_for_iou, mass_for_iou_one), axis=1)
+                iou_all.extend(iou_mass)
+                mass_for_iou.extend(mass_for_iou_one)
 
             batch_logger.info(f"Completed batch {batch_idx + 1}/{total_batches}")
 
@@ -278,22 +284,12 @@ def render_optimization_hard(
         y_pred_rend = torch.cat((y_pred_rend, prd.unsqueeze(2)), dim=-1)
 
         # Save results and metrics
-        os.makedirs(options.output_dir + "arrays/", exist_ok=True)
+        os.makedirs(os.path.join(options.output_dir, "arrays"), exist_ok=True)
+        iou_arr = np.asarray(iou_all, dtype=np.float32) if iou_all is not None else np.array([], dtype=np.float32)
         if options.init_random:
-            np.save(
-                options.output_dir + "arrays/hard_optimization_iou_random_" + name,
-                iou_all
-            )
-            np.save(
-                options.output_dir + "arrays/hard_optimization_iou_mass_random_" + name,
-                mass_for_iou
-            )
+            np.save(os.path.join(options.output_dir, "arrays", "hard_optimization_iou_random_" + name), iou_arr)
         else:
-            np.save(options.output_dir + "arrays/hard_optimization_iou_" + name, iou_all)
-            np.save(
-                options.output_dir + "arrays/hard_optimization_iou_mass_" + name,
-                mass_for_iou
-            )
+            np.save(os.path.join(options.output_dir, "arrays", "hard_optimization_iou_" + name), iou_arr)
 
         # Compute and save final metrics via tracer
         try:

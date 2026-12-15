@@ -90,9 +90,21 @@ class LineOptimizationState:
         self.length = length.clone().detach().requires_grad_(True).to(device)
         self.width = width.clone().detach().requires_grad_(True).to(device)
 
-        # Initialize optimizers
-        self.pos_optimizer = NonanAdam([self.cx, self.cy, self.theta], lr=refinement_config.learning_rate_lines)
-        self.size_optimizer = NonanAdam([self.length, self.width], lr=refinement_config.learning_rate_lines)
+        # Initialize optimizers with physically scaled parameter groups:
+        #   cx, cy in [0, 64] px; theta in radians; length in [0, 64] px; width in [0.5, 8] px.
+        base_lr = float(refinement_config.learning_rate_lines)
+        self.pos_optimizer = NonanAdam(
+            [
+                {"params": [self.cx, self.cy], "lr": base_lr * 1.5},
+                {"params": [self.theta], "lr": base_lr * 0.5},
+            ]
+        )
+        self.size_optimizer = NonanAdam(
+            [
+                {"params": [self.length], "lr": base_lr * 3.5},
+                {"params": [self.width], "lr": base_lr * 0.8},
+            ]
+        )
 
         # Initialize gradients
         (self.cx + self.cy + self.theta + self.length + self.width).reshape(-1)[0].backward()
@@ -210,13 +222,13 @@ class OptimizationLoop:
         self.patches_to_optimize = np.full(lines_batch.shape[0], True, bool)
         self.vector_rendering = render_lines_with_type(lines_batch.detach(), rendering_type)
 
-        # Final parameter storage
-        self.cx_final = torch.empty_like(self.opt_state.cx)
-        self.cy_final = torch.empty_like(self.opt_state.cy)
-        self.theta_final = torch.empty_like(self.opt_state.theta)
-        self.length_final = torch.empty_like(self.opt_state.length)
-        self.width_final = torch.empty_like(self.opt_state.width)
-        self.lines_batch_final = torch.empty_like(lines_batch)
+        # Final parameter storage (initialized from initial state so tail iterations never return garbage)
+        self.cx_final = self.opt_state.cx.data.clone()
+        self.cy_final = self.opt_state.cy.data.clone()
+        self.theta_final = self.opt_state.theta.data.clone()
+        self.length_final = self.opt_state.length.data.clone()
+        self.width_final = self.opt_state.width.data.clone()
+        self.lines_batch_final = lines_batch.clone()
         # History snapshots (appended at logging intervals)
         self.history_snapshots = []
 
@@ -451,6 +463,54 @@ class OptimizationLoop:
             return np.stack(self.history_snapshots, axis=0)
         except Exception:
             return None
+
+    def finalize_result(self) -> None:
+        """Snapshot the latest optimized parameters and collapse invisible/redundant primitives."""
+        with torch.no_grad():
+            self.cx_final[self.patches_to_optimize] = self.opt_state.cx.data[self.patches_to_optimize]
+            self.cy_final[self.patches_to_optimize] = self.opt_state.cy.data[self.patches_to_optimize]
+            self.theta_final[self.patches_to_optimize] = self.opt_state.theta.data[self.patches_to_optimize]
+            self.length_final[self.patches_to_optimize] = self.opt_state.length.data[self.patches_to_optimize]
+            self.width_final[self.patches_to_optimize] = self.opt_state.width.data[self.patches_to_optimize]
+
+            self.width_final[self.width_final < refinement_config.width_min_threshold] = 0
+
+            collapse_redundant_lines(
+                self.cx_final,
+                self.cy_final,
+                self.theta_final,
+                self.length_final,
+                self.width_final,
+                patches_to_consider=self.patches_to_optimize,
+            )
+
+            x1 = (
+                self.cx_final.data[self.patches_to_optimize]
+                - self.length_final.data[self.patches_to_optimize]
+                * torch.cos(self.theta_final.data[self.patches_to_optimize])
+                / 2
+            )
+            y1 = (
+                self.cy_final.data[self.patches_to_optimize]
+                - self.length_final.data[self.patches_to_optimize]
+                * torch.sin(self.theta_final.data[self.patches_to_optimize])
+                / 2
+            )
+            x2 = (
+                self.cx_final.data[self.patches_to_optimize]
+                + self.length_final.data[self.patches_to_optimize]
+                * torch.cos(self.theta_final.data[self.patches_to_optimize])
+                / 2
+            )
+            y2 = (
+                self.cy_final.data[self.patches_to_optimize]
+                + self.length_final.data[self.patches_to_optimize]
+                * torch.sin(self.theta_final.data[self.patches_to_optimize])
+                / 2
+            )
+            self.lines_batch_final[self.patches_to_optimize] = torch.stack(
+                [x1, y1, x2, y2, self.width_final[self.patches_to_optimize]], -1
+            )
 
     def get_final_result(self) -> torch.Tensor:
         """Get the final optimized line parameters."""

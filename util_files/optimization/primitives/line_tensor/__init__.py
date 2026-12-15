@@ -119,6 +119,9 @@ class LineTensor(PrimitiveTensor):
         else:
             return self._width
 
+    def _canonical_y_midpoint_offset(self):
+        return self._length.data.reshape(self.patches_n, self.primitives_n, 1) / 2
+
     def calculate_canonical_coordinates(self, pixel_coords, from_midpoint=False):
         r"""
 

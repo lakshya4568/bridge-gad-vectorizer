@@ -149,3 +149,40 @@ output/
 
 # Augmentation test outputs
 aug_test/
+
+# ---------------------------------------------------------------
+# Bridge GAD hybrid / CADTransUNet additions (keep repo code-only)
+# ---------------------------------------------------------------
+# macOS / editor junk
+.DS_Store
+**/.DS_Store
+.ruff_cache/
+
+# Local demo virtualenv (641 MB)
+.venv_demo/
+
+# Trained weights & checkpoints (182 MB each; share via release/Drive, not git)
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+
+# Generated experiment outputs, eval boards, live runs, QC images
+outputs/
+scratch/
+live_runs/
+
+# Training tiles / datasets / raw drawings / generated CAD
+*.npz
+*.dwg
+*.dxf
+*.pdf
+training dataset of dxf*/
+extracted_zips/
+
+# Colab upload chunks & temp archives
+*.part_*
+*.tar
+*.tar.gz
